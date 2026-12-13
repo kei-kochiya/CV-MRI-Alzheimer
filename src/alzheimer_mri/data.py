@@ -1,15 +1,19 @@
-"""Polars-backed dataset indexing, stratified splitting, and PyTorch DataLoaders."""
+"""Polars dataset indexing, stratified splitting, and high-throughput tensor batching."""
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import torch
+import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
 from alzheimer_mri.config import (
@@ -21,108 +25,80 @@ from alzheimer_mri.config import (
 )
 
 
-def scan_dataset(
-    data_dir: Path,
-    class_names: Iterable[str] = CLASS_NAMES,
-) -> pl.DataFrame:
-    """Scan image folders into a deterministic Polars DataFrame."""
+def scan_dataset(data_dir: Path, class_names: Iterable[str] = CLASS_NAMES) -> pl.DataFrame:
+    """Scan class folders into a deterministic Polars DataFrame sorted by `rel_path`."""
     data_dir = Path(data_dir)
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {data_dir}")
 
-    records: list[dict[str, object]] = []
-    for label_idx, class_name in enumerate(class_names):
-        class_dir = data_dir / class_name
-        if not class_dir.is_dir():
-            continue
-
-        display_name = CLASS_LABELS.get(class_name, class_name)
-        with os.scandir(class_dir) as entries:
-            for entry in entries:
-                if not entry.is_file():
-                    continue
-                ext = os.path.splitext(entry.name)[1].lower()
-                if ext not in VALID_EXTENSIONS:
-                    continue
-                records.append(
-                    {
-                        "rel_path": f"{class_name}/{entry.name}",
-                        "abs_path": entry.path,
-                        "class_name": class_name,
-                        "display_name": display_name,
-                        "label_idx": label_idx,
-                        "file_bytes": entry.stat().st_size,
-                    }
-                )
-
+    records = [
+        {
+            "rel_path": f"{cls}/{entry.name}",
+            "abs_path": entry.path,
+            "class_name": cls,
+            "display_name": CLASS_LABELS.get(cls, cls),
+            "label_idx": label_idx,
+            "file_bytes": entry.stat().st_size,
+        }
+        for label_idx, cls in enumerate(class_names)
+        if (data_dir / cls).is_dir()
+        for entry in os.scandir(data_dir / cls)
+        if entry.is_file() and os.path.splitext(entry.name)[1].lower() in VALID_EXTENSIONS
+    ]
     if not records:
         raise ValueError(f"No valid MRI images found under {data_dir}")
-
     return pl.DataFrame(records).sort("rel_path")
 
 
 def assign_stratified_splits(
-    df: pl.DataFrame,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-    test_ratio: float = 0.15,
-    seed: int = 42,
+    df: pl.DataFrame, train_ratio: float = 0.70, val_ratio: float = 0.15, test_ratio: float = 0.15, seed: int = 42,
 ) -> pl.DataFrame:
     """Assign deterministic stratified train/val/test splits per class using Polars."""
-    total_ratio = train_ratio + val_ratio + test_ratio
-    if abs(total_ratio - 1.0) > 1e-6:
-        raise ValueError(f"Split ratios must sum to 1.0, got {total_ratio:.4f}")
+    ratios = (train_ratio, val_ratio, test_ratio)
+    if any(not (0.0 <= r <= 1.0) for r in ratios):
+        raise ValueError(f"Each split ratio must lie in [0.0, 1.0], got {ratios}")
+    if abs(sum(ratios) - 1.0) > 1e-6:
+        raise ValueError(f"Split ratios must sum to 1.0, got {sum(ratios):.6f}")
+    if df.is_empty():
+        return df.with_columns(pl.lit("", dtype=pl.String).alias("split"))
 
-    # Sort before sampling so the split is identical regardless of filesystem scan order.
     shuffled = df.sort("rel_path").sample(fraction=1.0, shuffle=True, seed=seed)
+    n_cls = pl.len().over("class_name")
+    rank = pl.int_range(pl.len()).over("class_name")
+    # Small epsilon offsets IEEE-754 drift (e.g. 100 * 0.29 == 28.999999999999996).
+    train_end = (n_cls * train_ratio + 1e-9).floor().clip(0, n_cls).cast(pl.Int64)
+    val_end = n_cls if test_ratio == 0.0 else (n_cls * (train_ratio + val_ratio) + 1e-9).floor().clip(0, n_cls).cast(pl.Int64)
 
-    return (
-        shuffled.with_columns(
-            [
-                pl.int_range(pl.len()).over("class_name").alias("_cls_rank"),
-                pl.len().over("class_name").alias("_cls_total"),
-            ]
-        )
-        .with_columns(
-            pl.when(pl.col("_cls_rank") < (pl.col("_cls_total") * train_ratio).cast(pl.Int64))
-            .then(pl.lit("train"))
-            .when(
-                pl.col("_cls_rank")
-                < (pl.col("_cls_total") * (train_ratio + val_ratio)).cast(pl.Int64)
-            )
-            .then(pl.lit("val"))
-            .otherwise(pl.lit("test"))
-            .alias("split")
-        )
-        .drop(["_cls_rank", "_cls_total"])
-        .sort("rel_path")
-    )
+    return shuffled.with_columns(
+        pl.when(rank < train_end).then(pl.lit("train"))
+        .when(rank < val_end).then(pl.lit("val"))
+        .otherwise(pl.lit("test"))
+        .alias("split")
+    ).sort("rel_path")
 
 
 def build_or_load_manifest(
-    data_dir: Path,
-    manifest_path: Path,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-    test_ratio: float = 0.15,
-    seed: int = 42,
-    force_rebuild: bool = False,
+    data_dir: Path, manifest_path: Path, train_ratio: float = 0.70, val_ratio: float = 0.15,
+    test_ratio: float = 0.15, seed: int = 42, force_rebuild: bool = False,
 ) -> pl.DataFrame:
-    """Build or load the dataset Parquet manifest."""
+    """Build or load a Parquet manifest, rebuilding automatically if split parameters changed."""
     manifest_path = Path(manifest_path)
+    meta_path = manifest_path.with_suffix(".meta.json")
+    expected = {
+        "data_dir": str(Path(data_dir).resolve()),
+        "train_ratio": train_ratio, "val_ratio": val_ratio, "test_ratio": test_ratio, "seed": seed,
+    }
     if manifest_path.is_file() and not force_rebuild:
-        return pl.read_parquet(manifest_path)
+        meta_ok = not meta_path.is_file() or meta_path.read_text(encoding="utf-8") == json.dumps(expected)
+        if meta_ok:
+            cached = pl.read_parquet(manifest_path)
+            if not cached.is_empty():
+                return cached
 
-    raw_df = scan_dataset(data_dir)
-    manifest_df = assign_stratified_splits(
-        raw_df,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
-        test_ratio=test_ratio,
-        seed=seed,
-    )
+    manifest_df = assign_stratified_splits(scan_dataset(data_dir), train_ratio, val_ratio, test_ratio, seed)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_df.write_parquet(manifest_path)
+    meta_path.write_text(json.dumps(expected), encoding="utf-8")
     return manifest_df
 
 
@@ -130,100 +106,131 @@ def summarize_manifest(df: pl.DataFrame) -> pl.DataFrame:
     """Return per-split, per-class counts and mean file sizes via Polars."""
     return (
         df.group_by(["split", "label_idx", "class_name"])
-        .agg(
-            [
-                pl.len().alias("count"),
-                (pl.col("file_bytes").mean() / 1024.0).round(2).alias("avg_kb"),
-            ]
-        )
+        .agg([pl.len().alias("count"), (pl.col("file_bytes").mean() / 1024.0).round(2).alias("avg_kb")])
         .sort(["split", "label_idx"])
     )
 
 
 def compute_class_weights(df: pl.DataFrame, num_classes: int = len(CLASS_NAMES)) -> list[float]:
     """Compute balanced inverse-frequency class weights from the training split."""
-    train_counts = (
-        df.filter(pl.col("split") == "train")
-        .group_by("label_idx")
-        .agg(pl.len().alias("count"))
-        .sort("label_idx")
+    if num_classes <= 0:
+        raise ValueError(f"num_classes must be positive, got {num_classes}")
+    counts = (
+        df.filter((pl.col("split") == "train") & (pl.col("label_idx") >= 0) & (pl.col("label_idx") < num_classes))
+        .group_by("label_idx").agg(pl.len().alias("count"))
     )
-    counts_map = dict(zip(train_counts["label_idx"].to_list(), train_counts["count"].to_list()))
+    counts_map = dict(zip(counts["label_idx"].to_list(), counts["count"].to_list()))
     total = sum(counts_map.values())
-    if total == 0:
-        return [1.0] * num_classes
-
-    weights = []
-    for idx in range(num_classes):
-        count = counts_map.get(idx, 1)
-        weights.append(total / (num_classes * count))
-    return weights
+    return [1.0] * num_classes if total == 0 else [total / (num_classes * max(counts_map.get(i, 1), 1)) for i in range(num_classes)]
 
 
 def get_transforms(img_size: int = 224, is_train: bool = False) -> transforms.Compose:
-    """Return MRI-appropriate torchvision transforms for ResNet34."""
+    """Return torchvision transforms for single-image inference."""
+    ops: list[object] = [transforms.Resize((img_size, img_size))]
     if is_train:
-        return transforms.Compose(
-            [
-                transforms.Resize((img_size, img_size)),
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomRotation(degrees=10),
-                transforms.ColorJitter(brightness=0.1, contrast=0.1),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-            ]
-        )
-    return transforms.Compose(
-        [
-            transforms.Resize((img_size, img_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        ]
+        ops.extend([transforms.RandomHorizontalFlip(0.5), transforms.RandomRotation(10), transforms.ColorJitter(0.1, 0.1)])
+    ops.extend([transforms.ToTensor(), transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)])
+    return transforms.Compose(ops)
+
+
+def imagenet_stats(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(mean_255, std_255)` broadcast tensors on `device` for uint8 normalization."""
+    return (
+        torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1) * 255.0,
+        torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1) * 255.0,
     )
 
 
-class AlzheimerMRIDataset(Dataset[tuple[torch.Tensor, int]]):
-    """PyTorch Dataset backed by a Polars manifest DataFrame."""
-
-    def __init__(self, manifest_df: pl.DataFrame, transform: transforms.Compose | None = None):
-        self.paths = manifest_df["abs_path"].to_list()
-        self.labels = manifest_df["label_idx"].to_list()
-        self.transform = transform
-
-    def __len__(self) -> int:
-        return len(self.paths)
-
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
-        with Image.open(self.paths[index]) as img:
-            rgb_img = img.convert("RGB")
-            tensor = self.transform(rgb_img) if self.transform else transforms.ToTensor()(rgb_img)
-        return tensor, int(self.labels[index])
+def _decode_and_resize(path: str, img_size: int) -> torch.Tensor:
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        if rgb.size != (img_size, img_size):
+            rgb = rgb.resize((img_size, img_size), Image.Resampling.BILINEAR)
+        return torch.from_numpy(np.array(rgb, dtype=np.uint8)).permute(2, 0, 1)
 
 
-def create_dataloaders(
-    manifest_df: pl.DataFrame,
-    img_size: int = 224,
-    batch_size: int = 32,
-    num_workers: int = 4,
-    pin_memory: bool = False,
-) -> dict[str, DataLoader[tuple[torch.Tensor, int]]]:
-    """Create train, validation, and test PyTorch DataLoaders from a Polars manifest."""
-    loaders: dict[str, DataLoader[tuple[torch.Tensor, int]]] = {}
-    persistent = num_workers > 0
+def load_split_tensors(split_df: pl.DataFrame, img_size: int = 224, max_samples: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Parallel-decode a split into `(N, 3, img_size, img_size)` uint8 images and `int64` labels."""
+    if max_samples is not None:
+        split_df = split_df.head(max_samples)
+    paths = split_df["abs_path"].to_list()
+    labels = torch.tensor(split_df["label_idx"].to_list(), dtype=torch.long)
+    if not paths:
+        return torch.empty((0, 3, img_size, img_size), dtype=torch.uint8), labels
+    workers = min(16, max(1, os.cpu_count() or 4), len(paths))
+    if workers == 1:
+        return torch.stack([_decode_and_resize(p, img_size) for p in paths]), labels
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return torch.stack(list(pool.map(lambda p: _decode_and_resize(p, img_size), paths))), labels
 
-    for split_name in ("train", "val", "test"):
-        split_df = manifest_df.filter(pl.col("split") == split_name)
-        is_train = split_name == "train"
-        dataset = AlzheimerMRIDataset(
-            split_df,
-            transform=get_transforms(img_size=img_size, is_train=is_train),
-        )
-        loaders[split_name] = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=is_train,
-            num_workers=num_workers,
-            pin_memory=pin_memory,
-            persistent_workers=persistent,
-        )
-    return loaders
+
+def fits_in_memory(num_images: int, img_size: int) -> bool:
+    """Return True when preloading `num_images` uint8 tensors fits safely within free RAM."""
+    avail = 8 * 1024**3
+    if os.name == "nt":
+        class _Mem(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("tot", ctypes.c_ulonglong),
+                        ("avail", ctypes.c_ulonglong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                        ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("aev", ctypes.c_ulonglong)]
+        ms = _Mem(len=ctypes.sizeof(_Mem))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            avail = int(ms.avail)
+    return (num_images * 3 * img_size * img_size) < avail * 0.55
+
+
+def prepare_batch(
+    uint8_images: torch.Tensor, mean_255: torch.Tensor, std_255: torch.Tensor,
+    augment: bool = False, channels_last: bool = False,
+) -> torch.Tensor:
+    """Normalize a `(B, 3, H, W)` uint8 batch on-device, with optional vectorized MRI augmentation."""
+    x = uint8_images.float()
+    if augment:
+        b, _, h, w = x.shape
+        dev = x.device
+        x = torch.where(torch.rand(b, 1, 1, 1, device=dev) < 0.5, x.flip(-1), x)
+        angles = (torch.rand(b, device=dev) * 20.0 - 10.0) * (3.14159265 / 180.0)
+        cos_a, sin_a = torch.cos(angles), torch.sin(angles)
+        theta = torch.zeros((b, 2, 3), device=dev, dtype=x.dtype)
+        theta[:, 0, 0], theta[:, 0, 1] = cos_a, -sin_a
+        theta[:, 1, 0], theta[:, 1, 1] = sin_a, cos_a
+        x = F.grid_sample(x, F.affine_grid(theta, (b, 3, h, w), align_corners=False), mode="bilinear", padding_mode="zeros", align_corners=False)
+        contrast = 0.9 + 0.2 * torch.rand((b, 1, 1, 1), device=dev)
+        brightness = (torch.rand((b, 1, 1, 1), device=dev) * 0.2 - 0.1) * 255.0
+        x = ((x - 127.5) * contrast + 127.5 + brightness).clamp_(0.0, 255.0)
+    x = x.sub_(mean_255).div_(std_255)
+    return x.to(memory_format=torch.channels_last) if channels_last else x
+
+
+def iter_split_batches(
+    source: tuple[torch.Tensor, torch.Tensor] | pl.DataFrame,
+    img_size: int, batch_size: int, device: torch.device,
+    mean_255: torch.Tensor, std_255: torch.Tensor,
+    shuffle: bool, augment: bool, channels_last: bool, max_batches: int | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Yield normalized `(images, labels)` batches from either a preloaded tensor pair or DataFrame."""
+    if isinstance(source, tuple):
+        images_all, labels_all = source
+        order = torch.randperm(labels_all.size(0)) if shuffle else torch.arange(labels_all.size(0))
+        for b_idx, start in enumerate(range(0, labels_all.size(0), batch_size)):
+            if max_batches is not None and b_idx >= max_batches:
+                break
+            idx = order[start : start + batch_size]
+            yield (
+                prepare_batch(images_all[idx].to(device, non_blocking=True), mean_255, std_255, augment, channels_last),
+                labels_all[idx].to(device, non_blocking=True),
+            )
+        return
+
+    df = source.sample(fraction=1.0, shuffle=True) if shuffle else source
+    chunk_rows = max(batch_size * 16, 1024)
+    emitted = 0
+    for c_start in range(0, df.height, chunk_rows):
+        imgs_u8, lbls = load_split_tensors(df.slice(c_start, chunk_rows), img_size=img_size)
+        for start in range(0, lbls.size(0), batch_size):
+            if max_batches is not None and emitted >= max_batches:
+                return
+            emitted += 1
+            yield (
+                prepare_batch(imgs_u8[start : start + batch_size].to(device, non_blocking=True), mean_255, std_255, augment, channels_last),
+                lbls[start : start + batch_size].to(device, non_blocking=True),
+            )

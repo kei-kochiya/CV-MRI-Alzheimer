@@ -1,4 +1,4 @@
-"""Two-stage PyTorch ResNet34 training script with AMP and Polars metric logging."""
+"""Two-stage PyTorch ResNet34 training with GPU batch augmentation, AMP, and Polars logging."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import torch
 from torch import nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
-from tqdm import tqdm
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -23,12 +22,17 @@ from alzheimer_mri.config import CLASS_NAMES, TrainConfig
 from alzheimer_mri.data import (
     build_or_load_manifest,
     compute_class_weights,
-    create_dataloaders,
+    fits_in_memory,
+    imagenet_stats,
+    iter_split_batches,
+    load_split_tensors,
     summarize_manifest,
 )
 from alzheimer_mri.model import (
+    amp_dtype_for,
     build_resnet34,
     count_parameters,
+    load_checkpoint,
     resolve_device,
     save_checkpoint,
     set_backbone_trainable,
@@ -45,82 +49,70 @@ def set_seed(seed: int) -> None:
 
 def run_epoch(
     model: nn.Module,
-    loader: torch.utils.data.DataLoader[tuple[torch.Tensor, int]],
+    source: tuple[torch.Tensor, torch.Tensor] | pl.DataFrame,
     criterion: nn.Module,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
     scaler: torch.amp.GradScaler | None = None,
-    amp_enabled: bool = False,
+    amp_dtype: torch.dtype | None = None,
+    img_size: int = 224,
+    batch_size: int = 32,
+    mean_255: torch.Tensor | None = None,
+    std_255: torch.Tensor | None = None,
+    channels_last: bool = False,
     max_batches: int | None = None,
-    desc: str = "",
 ) -> tuple[float, float]:
-    """Run one training or evaluation epoch and return (avg_loss, accuracy)."""
+    """Run one training or evaluation epoch and return `(avg_loss, accuracy)`."""
     is_train = optimizer is not None
     model.train(is_train)
+    if mean_255 is None or std_255 is None:
+        mean_255, std_255 = imagenet_stats(device)
 
-    total_loss = 0.0
-    total_correct = 0
-    total_samples = 0
-
-    progress = tqdm(loader, desc=desc, leave=False)
-    for batch_idx, (images, labels) in enumerate(progress):
-        if max_batches is not None and batch_idx >= max_batches:
-            break
-
-        images = images.to(device, non_blocking=True)
-        labels = labels.to(device, non_blocking=True)
-
-        if is_train:
+    total_loss, total_correct, total_samples = 0.0, 0, 0
+    batches = iter_split_batches(
+        source, img_size, batch_size, device, mean_255, std_255,
+        shuffle=is_train, augment=is_train, channels_last=channels_last, max_batches=max_batches,
+    )
+    for images, labels in batches:
+        if is_train and optimizer is not None:
             optimizer.zero_grad(set_to_none=True)
-
         with torch.set_grad_enabled(is_train):
-            with torch.amp.autocast("cuda", enabled=amp_enabled):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
                 logits = model(images)
                 loss = criterion(logits, labels)
-
             if is_train and optimizer is not None:
-                if scaler is not None and amp_enabled:
+                if scaler is not None and scaler.is_enabled():
                     scaler.scale(loss).backward()
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
                     optimizer.step()
-
-        batch_size = labels.size(0)
-        total_loss += float(loss.item()) * batch_size
+        bs = labels.size(0)
+        total_loss += float(loss.item()) * bs
         total_correct += int((logits.argmax(dim=1) == labels).sum().item())
-        total_samples += batch_size
+        total_samples += bs
 
-    if total_samples == 0:
-        return 0.0, 0.0
-    return total_loss / total_samples, total_correct / total_samples
+    return (total_loss / total_samples, total_correct / total_samples) if total_samples else (0.0, 0.0)
 
 
 def plot_training_curves(history_df: pl.DataFrame, output_path: Path, warmup_epochs: int) -> None:
     """Save accuracy and loss curves from the Polars training history DataFrame."""
     if history_df.is_empty():
         return
-
     epochs = list(range(1, history_df.height + 1))
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-
-    axes[0].plot(epochs, history_df["train_acc"].to_list(), label="Train Accuracy")
-    axes[0].plot(epochs, history_df["val_acc"].to_list(), label="Val Accuracy")
-    if 0 < warmup_epochs < len(epochs):
-        axes[0].axvline(x=warmup_epochs, color="#666666", linestyle="--", label="Fine-tune start")
-    axes[0].set_title("Accuracy")
-    axes[0].set_xlabel("Epoch")
-    axes[0].legend()
-
-    axes[1].plot(epochs, history_df["train_loss"].to_list(), label="Train Loss")
-    axes[1].plot(epochs, history_df["val_loss"].to_list(), label="Val Loss")
-    if 0 < warmup_epochs < len(epochs):
-        axes[1].axvline(x=warmup_epochs, color="#666666", linestyle="--", label="Fine-tune start")
-    axes[1].set_title("Loss")
-    axes[1].set_xlabel("Epoch")
-    axes[1].legend()
-
+    for ax, (tr_c, va_c, tr_l, va_l, title) in zip(
+        axes,
+        (("train_acc", "val_acc", "Train Accuracy", "Val Accuracy", "Accuracy"),
+         ("train_loss", "val_loss", "Train Loss", "Val Loss", "Loss")),
+    ):
+        ax.plot(epochs, history_df[tr_c].to_list(), label=tr_l)
+        ax.plot(epochs, history_df[va_c].to_list(), label=va_l)
+        if 0 < warmup_epochs < len(epochs):
+            ax.axvline(x=warmup_epochs, color="#666666", linestyle="--", label="Fine-tune start")
+        ax.set(title=title, xlabel="Epoch")
+        ax.legend()
     fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=150)
@@ -131,139 +123,83 @@ def train(config: TrainConfig) -> pl.DataFrame:
     """Execute two-stage ResNet34 training and return the Polars history DataFrame."""
     set_seed(config.seed)
     device = resolve_device(config.device)
-    amp_enabled = config.use_amp and device.type == "cuda"
+    is_cuda = device.type == "cuda"
+    amp_dtype = amp_dtype_for(device) if (config.use_amp and is_cuda) else None
+    if is_cuda:
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
 
     manifest_df = build_or_load_manifest(
-        data_dir=config.data_dir,
-        manifest_path=config.manifest_path,
-        train_ratio=config.train_ratio,
-        val_ratio=config.val_ratio,
-        test_ratio=config.test_ratio,
-        seed=config.seed,
+        config.data_dir, config.manifest_path, config.train_ratio, config.val_ratio, config.test_ratio, config.seed
     )
-    print("Dataset split summary:")
-    print(summarize_manifest(manifest_df))
+    print("Dataset split summary:\n", summarize_manifest(manifest_df))
 
-    loaders = create_dataloaders(
-        manifest_df=manifest_df,
-        img_size=config.img_size,
-        batch_size=config.batch_size,
-        num_workers=config.num_workers,
-        pin_memory=(device.type == "cuda"),
+    max_samples = config.max_batches * config.batch_size if config.max_batches is not None else None
+    split_dfs = {s: manifest_df.filter(pl.col("split") == s) for s in ("train", "val")}
+    preload = fits_in_memory(max_samples * 2 if max_samples else manifest_df.height, config.img_size)
+    sources: dict[str, tuple[torch.Tensor, torch.Tensor] | pl.DataFrame] = {
+        s: load_split_tensors(df, config.img_size, max_samples) if preload else df for s, df in split_dfs.items()
+    }
+
+    mean_255, std_255 = imagenet_stats(device)
+    model = build_resnet34(len(CLASS_NAMES), config.pretrained, config.dropout).to(
+        device=device, memory_format=torch.channels_last if is_cuda else torch.preserve_format
     )
-
-    model = build_resnet34(
-        num_classes=len(CLASS_NAMES),
-        pretrained=config.pretrained,
-        dropout=config.dropout,
-    ).to(device)
-
-    weight_tensor = None
-    if config.use_class_weights:
-        weights = compute_class_weights(manifest_df, num_classes=len(CLASS_NAMES))
-        weight_tensor = torch.tensor(weights, dtype=torch.float32, device=device)
-
-    criterion = nn.CrossEntropyLoss(
-        weight=weight_tensor,
-        label_smoothing=config.label_smoothing,
+    weights = (
+        torch.tensor(compute_class_weights(manifest_df, len(CLASS_NAMES)), dtype=torch.float32, device=device)
+        if config.use_class_weights else None
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    criterion = nn.CrossEntropyLoss(weight=weights, label_smoothing=config.label_smoothing)
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
     history_rows: list[dict[str, object]] = []
-    best_val_acc = -1.0
-    best_val_loss = float("inf")
-    global_epoch = 0
+    best_val_acc, best_val_loss, global_epoch = -1.0, float("inf"), 0
 
-    stages = [
+    for stage_name, num_epochs, lr, backbone_trainable in (
         ("warmup", config.warmup_epochs, config.warmup_lr, False),
         ("finetune", config.finetune_epochs, config.finetune_lr, True),
-    ]
-
-    for stage_name, num_epochs, lr, backbone_trainable in stages:
+    ):
         if num_epochs <= 0:
             continue
+        if stage_name == "finetune" and config.checkpoint_path.is_file():
+            model.load_state_dict(load_checkpoint(config.checkpoint_path, device=device)[0].state_dict())
 
         set_backbone_trainable(model, trainable=backbone_trainable)
-        total_p, trainable_p = count_parameters(model)
-        print(
-            f"\n[{stage_name.upper()}] device={device} amp={amp_enabled} "
-            f"params={trainable_p:,}/{total_p:,} lr={lr}"
-        )
+        total_p, train_p = count_parameters(model)
+        print(f"\n[{stage_name.upper()}] device={device} amp={amp_dtype} params={train_p:,}/{total_p:,} lr={lr}")
 
-        optimizer = AdamW(
-            (p for p in model.parameters() if p.requires_grad),
-            lr=lr,
-            weight_decay=config.weight_decay,
-        )
+        optimizer = AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=config.weight_decay, fused=is_cuda)
         scheduler = CosineAnnealingLR(optimizer, T_max=max(num_epochs, 1))
-        epochs_without_improvement = 0
+        stale_epochs = 0
 
         for stage_epoch in range(1, num_epochs + 1):
             global_epoch += 1
             t0 = time.perf_counter()
-
-            train_loss, train_acc = run_epoch(
-                model=model,
-                loader=loaders["train"],
-                criterion=criterion,
-                device=device,
-                optimizer=optimizer,
-                scaler=scaler,
-                amp_enabled=amp_enabled,
-                max_batches=config.max_batches,
-                desc=f"{stage_name} {stage_epoch}/{num_epochs} [train]",
-            )
-            val_loss, val_acc = run_epoch(
-                model=model,
-                loader=loaders["val"],
-                criterion=criterion,
-                device=device,
-                amp_enabled=amp_enabled,
-                max_batches=config.max_batches,
-                desc=f"{stage_name} {stage_epoch}/{num_epochs} [val]",
-            )
+            epoch_lr = float(optimizer.param_groups[0]["lr"])
+            kw = {
+                "criterion": criterion, "device": device, "amp_dtype": amp_dtype, "img_size": config.img_size,
+                "batch_size": config.batch_size, "mean_255": mean_255, "std_255": std_255,
+                "channels_last": is_cuda, "max_batches": config.max_batches,
+            }
+            tr_loss, tr_acc = run_epoch(model, sources["train"], optimizer=optimizer, scaler=scaler, **kw)
+            va_loss, va_acc = run_epoch(model, sources["val"], **kw)
             scheduler.step()
             elapsed = time.perf_counter() - t0
-            current_lr = float(optimizer.param_groups[0]["lr"])
 
-            history_rows.append(
-                {
-                    "global_epoch": global_epoch,
-                    "stage": stage_name,
-                    "stage_epoch": stage_epoch,
-                    "train_loss": round(train_loss, 5),
-                    "train_acc": round(train_acc, 5),
-                    "val_loss": round(val_loss, 5),
-                    "val_acc": round(val_acc, 5),
-                    "lr": current_lr,
-                    "duration_sec": round(elapsed, 2),
-                }
-            )
-            print(
-                f"Epoch {global_epoch:02d} ({stage_name}) | "
-                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
-                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} | "
-                f"time={elapsed:.1f}s"
-            )
+            history_rows.append({
+                "global_epoch": global_epoch, "stage": stage_name, "stage_epoch": stage_epoch,
+                "train_loss": round(tr_loss, 5), "train_acc": round(tr_acc, 5),
+                "val_loss": round(va_loss, 5), "val_acc": round(va_acc, 5),
+                "lr": epoch_lr, "duration_sec": round(elapsed, 2),
+            })
+            print(f"Epoch {global_epoch:02d} ({stage_name}) | train={tr_loss:.4f}/{tr_acc:.4f} | val={va_loss:.4f}/{va_acc:.4f} | {elapsed:.1f}s")
 
-            improved = val_acc > best_val_acc or (
-                abs(val_acc - best_val_acc) < 1e-5 and val_loss < best_val_loss
-            )
-            if improved:
-                best_val_acc = val_acc
-                best_val_loss = val_loss
-                epochs_without_improvement = 0
-                save_checkpoint(
-                    path=config.checkpoint_path,
-                    model=model,
-                    config=config,
-                    epoch=global_epoch,
-                    val_acc=val_acc,
-                    val_loss=val_loss,
-                )
+            if (va_acc > best_val_acc) or (va_acc == best_val_acc and va_loss < best_val_loss):
+                best_val_acc, best_val_loss, stale_epochs = va_acc, va_loss, 0
+                save_checkpoint(config.checkpoint_path, model, config, global_epoch, va_acc, va_loss)
             else:
-                epochs_without_improvement += 1
-                if epochs_without_improvement >= config.early_stopping_patience:
+                stale_epochs += 1
+                if stale_epochs >= config.early_stopping_patience:
                     print(f"Early stopping triggered in {stage_name} at epoch {global_epoch}.")
                     break
 
@@ -271,51 +207,33 @@ def train(config: TrainConfig) -> pl.DataFrame:
     config.output_dir.mkdir(parents=True, exist_ok=True)
     history_df.write_parquet(config.history_path)
     history_df.write_csv(config.output_dir / "training_history.csv")
-    plot_training_curves(
-        history_df,
-        output_path=config.output_dir / "training_curves.png",
-        warmup_epochs=config.warmup_epochs,
-    )
+    plot_training_curves(history_df, config.output_dir / "training_curves.png", config.warmup_epochs)
     print(f"\nBest validation accuracy: {best_val_acc:.4f} -> {config.checkpoint_path}")
     return history_df
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train ResNet34 on Alzheimer's MRI dataset.")
-    parser.add_argument("--data-dir", type=Path, default=Path("dataset"))
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts"))
-    parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--warmup-epochs", type=int, default=5)
-    parser.add_argument("--finetune-epochs", type=int, default=15)
-    parser.add_argument("--warmup-lr", type=float, default=1e-3)
-    parser.add_argument("--finetune-lr", type=float, default=1e-4)
-    parser.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda"))
-    parser.add_argument("--no-amp", action="store_true")
-    parser.add_argument("--no-pretrained", action="store_true")
-    parser.add_argument("--dry-run", action="store_true", help="Run 1 warmup + 1 finetune epoch with 2 batches.")
-    return parser.parse_args()
-
-
 def main() -> None:
-    args = parse_args()
-    cfg = TrainConfig(
-        data_dir=args.data_dir,
-        output_dir=args.output_dir,
-        img_size=args.img_size,
-        batch_size=args.batch_size,
-        num_workers=0 if args.dry_run else args.num_workers,
-        warmup_epochs=1 if args.dry_run else args.warmup_epochs,
-        finetune_epochs=1 if args.dry_run else args.finetune_epochs,
-        warmup_lr=args.warmup_lr,
-        finetune_lr=args.finetune_lr,
-        device=args.device,
-        use_amp=not args.no_amp,
-        pretrained=not args.no_pretrained,
-        max_batches=2 if args.dry_run else None,
-    )
-    train(cfg)
+    p = argparse.ArgumentParser(description="Train ResNet34 on Alzheimer's MRI dataset.")
+    p.add_argument("--data-dir", type=Path, default=Path("dataset"))
+    p.add_argument("--output-dir", type=Path, default=Path("artifacts"))
+    p.add_argument("--img-size", type=int, default=224)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--warmup-epochs", type=int, default=5)
+    p.add_argument("--finetune-epochs", type=int, default=15)
+    p.add_argument("--warmup-lr", type=float, default=1e-3)
+    p.add_argument("--finetune-lr", type=float, default=1e-4)
+    p.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda"))
+    p.add_argument("--no-amp", action="store_true")
+    p.add_argument("--no-pretrained", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="Run 1 warmup + 1 finetune epoch with 2 batches.")
+    a = p.parse_args()
+    train(TrainConfig(
+        data_dir=a.data_dir, output_dir=a.output_dir, img_size=a.img_size, batch_size=a.batch_size,
+        num_workers=0 if a.dry_run else a.num_workers, warmup_epochs=1 if a.dry_run else a.warmup_epochs,
+        finetune_epochs=1 if a.dry_run else a.finetune_epochs, warmup_lr=a.warmup_lr, finetune_lr=a.finetune_lr,
+        device=a.device, use_amp=not a.no_amp, pretrained=not a.no_pretrained, max_batches=2 if a.dry_run else None,
+    ))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Central configuration and class definitions for Alzheimer's MRI classification."""
+"""Configuration constants and training hyperparameters for Alzheimer's MRI classification."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +24,7 @@ VALID_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})
 
 @dataclass(slots=True)
 class TrainConfig:
-    """Hyperparameters and paths for two-stage ResNet34 training."""
+    """Hyperparameters and output paths for two-stage ResNet34 training."""
 
     data_dir: Path = Path("dataset")
     output_dir: Path = Path("artifacts")

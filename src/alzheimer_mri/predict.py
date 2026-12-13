@@ -1,4 +1,4 @@
-"""Single-image ResNet34 inference, Grad-CAM explainability, and PDF report export."""
+"""Thread-safe ResNet34 inference, Grad-CAM explainability, and PDF report export."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ import argparse
 import base64
 import datetime
 import io
-import os
-import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,76 +29,65 @@ class PredictionResult:
     probabilities: dict[str, float]
     heatmap_overlay: Image.Image
     raw_heatmap: np.ndarray
-    model_mode: str  # "trained" or "preview_untrained"
+    model_mode: str
 
 
 def image_to_data_url(image: Image.Image, fmt: str = "PNG") -> str:
-    """Encode a PIL image to a base64 data URL."""
+    """Encode a PIL image to a base64 data URL using fast PNG compression."""
     buf = io.BytesIO()
-    image.save(buf, format=fmt)
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/{fmt.lower()};base64,{encoded}"
+    image.save(buf, format=fmt, **({"compress_level": 1} if fmt.upper() == "PNG" else {}))
+    return f"data:image/{fmt.lower()};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
-def create_pdf_report(
-    original_image: Image.Image,
-    overlay_image: Image.Image,
-    result: PredictionResult,
-) -> bytes:
-    """Generate a clinical summary PDF containing original MRI, Grad-CAM, and scores."""
+def _latin1(text: str) -> str:
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def _fit_box(image: Image.Image, max_w: float = 82.0, max_h: float = 86.0) -> tuple[float, float]:
+    scale = min(max_w / max(image.width, 1), max_h / max(image.height, 1))
+    return image.width * scale, image.height * scale
+
+
+def create_pdf_report(original_image: Image.Image, overlay_image: Image.Image, result: PredictionResult) -> bytes:
+    """Generate an in-memory clinical summary PDF containing original MRI, Grad-CAM, and scores."""
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 18)
     pdf.cell(0, 12, "ALZHEIMER MRI SCREENING REPORT", new_x="LMARGIN", new_y="NEXT", align="C")
-    pdf.ln(4)
+    pdf.ln(3)
 
     pdf.set_font("Helvetica", size=10)
-    timestamp = datetime.datetime.now(datetime.UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    pdf.cell(0, 7, f"Generated: {timestamp} | Backbone: PyTorch ResNet34 ({result.model_mode})", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(4)
+    ts = datetime.datetime.now(datetime.UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    pdf.cell(0, 7, _latin1(f"Generated: {ts} | Backbone: PyTorch ResNet34 ({result.model_mode})"), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
 
     pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 9, f"Predicted Stage: {result.display_label}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 9, _latin1(f"Predicted Stage: {result.display_label}"), new_x="LMARGIN", new_y="NEXT")
     pdf.cell(0, 9, f"Confidence: {result.confidence * 100:.2f}%", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(4)
+    pdf.ln(3)
 
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 8, "Class Probability Distribution:", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", size=10)
     for cls_name, prob in result.probabilities.items():
-        label = CLASS_LABELS.get(cls_name, cls_name)
-        pdf.cell(0, 6, f"  - {label}: {prob * 100:.2f}%", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(6)
+        pdf.cell(0, 6, _latin1(f"  - {CLASS_LABELS.get(cls_name, cls_name)}: {prob * 100:.2f}%"), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(5)
 
-    tmp_orig = None
-    tmp_cam = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as f1:
-            original_image.convert("RGB").save(f1.name)
-            tmp_orig = f1.name
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as f2:
-            overlay_image.convert("RGB").save(f2.name)
-            tmp_cam = f2.name
+    y_top = pdf.get_y()
+    w1, h1 = _fit_box(original_image)
+    w2, h2 = _fit_box(overlay_image)
+    pdf.image(original_image.convert("RGB"), x=15 + (82.0 - w1) / 2, y=y_top, w=w1, h=h1)
+    pdf.image(overlay_image.convert("RGB"), x=110 + (82.0 - w2) / 2, y=y_top, w=w2, h=h2)
+    pdf.set_y(y_top + max(h1, h2) + 4)
 
-        y_top = pdf.get_y()
-        pdf.image(tmp_orig, x=15, y=y_top, w=82)
-        pdf.image(tmp_cam, x=110, y=y_top, w=82)
-        pdf.set_y(y_top + 86)
-        pdf.set_font("Helvetica", "I", 9)
-        pdf.cell(95, 6, "Original Axial MRI", align="C")
-        pdf.cell(95, 6, "ResNet34 Grad-CAM Attention Overlay", align="C", new_x="LMARGIN", new_y="NEXT")
-    finally:
-        for path in (tmp_orig, tmp_cam):
-            if path and os.path.exists(path):
-                os.unlink(path)
-
+    pdf.set_font("Helvetica", "I", 9)
+    pdf.cell(95, 6, "Original Axial MRI", align="C")
+    pdf.cell(95, 6, "ResNet34 Grad-CAM Attention Overlay", align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(8)
     pdf.set_font("Helvetica", "I", 8)
     pdf.multi_cell(
-        0,
-        5,
-        "Disclaimer: This automated deep-learning output is for research and educational "
-        "decision support only and does not constitute a medical diagnosis.",
+        0, 5,
+        _latin1("Disclaimer: Research and educational decision support only - not a medical diagnosis."),
     )
     return bytes(pdf.output())
 
@@ -107,77 +95,48 @@ def create_pdf_report(
 class AlzheimerPredictor:
     """Thread-safe inference wrapper for ResNet34 + Grad-CAM."""
 
-    def __init__(
-        self,
-        checkpoint_path: Path = Path("artifacts/resnet34_best.pt"),
-        device_name: str = "auto",
-        allow_untrained_fallback: bool = True,
-    ):
+    def __init__(self, checkpoint_path: Path = Path("artifacts/resnet34_best.pt"), device_name: str = "auto", allow_untrained_fallback: bool = True):
         self.device = resolve_device(device_name)
         self.checkpoint_path = Path(checkpoint_path)
+        self._lock = threading.Lock()
 
         if self.checkpoint_path.is_file():
             self.model, meta = load_checkpoint(self.checkpoint_path, device=self.device)
             self.class_names = tuple(meta.get("class_names", CLASS_NAMES))
             self.img_size = int(meta.get("img_size", 224))
-            self.val_acc = float(meta.get("val_acc", 0.0))
-            self.epoch = int(meta.get("epoch", 0))
-            self.model_mode = "trained"
+            self.val_acc, self.epoch, self.model_mode = float(meta.get("val_acc", 0.0)), int(meta.get("epoch", 0)), "trained"
         elif allow_untrained_fallback:
-            self.model = build_resnet34(num_classes=len(CLASS_NAMES), pretrained=False).to(self.device)
-            self.model.eval()
-            self.class_names = CLASS_NAMES
-            self.img_size = 224
-            self.val_acc = 0.0
-            self.epoch = 0
-            self.model_mode = "preview_untrained"
+            self.model = build_resnet34(len(CLASS_NAMES), pretrained=False).to(self.device).eval()
+            self.class_names, self.img_size, self.val_acc, self.epoch, self.model_mode = CLASS_NAMES, 224, 0.0, 0, "preview_untrained"
         else:
-            raise FileNotFoundError(
-                f"Trained ResNet34 checkpoint not found at {self.checkpoint_path}. "
-                "Run `python -m alzheimer_mri.train` first."
-            )
+            raise FileNotFoundError(f"Checkpoint not found at {self.checkpoint_path}. Run `python -m alzheimer_mri.train` first.")
 
         self.transform = get_transforms(img_size=self.img_size, is_train=False)
+        self._cam = GradCAM(self.model)
 
     def predict_image(self, image: Image.Image, alpha: float = 0.42) -> PredictionResult:
-        rgb_image = image.convert("RGB")
-        tensor = self.transform(rgb_image).unsqueeze(0).to(self.device)
-
-        with GradCAM(self.model) as cam:
-            heatmap, logits = cam.generate(tensor)
-
-        probs = torch.softmax(logits[0], dim=0).cpu().numpy()
-        best_idx = int(np.argmax(probs))
-        best_class = self.class_names[best_idx]
-        overlay = render_overlay(rgb_image, heatmap, alpha=alpha)
-
-        prob_map = {cls: float(probs[i]) for i, cls in enumerate(self.class_names)}
+        rgb = image.convert("RGB")
+        tensor = self.transform(rgb).unsqueeze(0).to(self.device)
+        with self._lock:
+            heatmap, logits = self._cam.generate(tensor)
+        probs = torch.softmax(logits[0].float(), dim=0).cpu().numpy()
+        idx = int(np.argmax(probs))
+        cls = self.class_names[idx]
         return PredictionResult(
-            predicted_class=best_class,
-            display_label=CLASS_LABELS.get(best_class, best_class),
-            confidence=float(probs[best_idx]),
-            probabilities=prob_map,
-            heatmap_overlay=overlay,
-            raw_heatmap=heatmap,
-            model_mode=self.model_mode,
+            predicted_class=cls, display_label=CLASS_LABELS.get(cls, cls), confidence=float(probs[idx]),
+            probabilities={name: float(probs[i]) for i, name in enumerate(self.class_names)},
+            heatmap_overlay=render_overlay(rgb, heatmap, alpha=alpha), raw_heatmap=heatmap, model_mode=self.model_mode,
         )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Predict Alzheimer's stage for an MRI image.")
-    parser.add_argument("--image", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, default=Path("artifacts/resnet34_best.pt"))
-    parser.add_argument("--device", type=str, default="auto")
-    return parser.parse_args()
-
-
 def main() -> None:
-    args = parse_args()
-    predictor = AlzheimerPredictor(checkpoint_path=args.checkpoint, device_name=args.device)
-    with Image.open(args.image) as img:
-        res = predictor.predict_image(img)
-    print(f"Mode: {res.model_mode}")
-    print(f"Prediction: {res.display_label} ({res.confidence * 100:.2f}%)")
+    p = argparse.ArgumentParser(description="Predict Alzheimer's stage for an MRI image.")
+    p.add_argument("--image", type=Path, required=True)
+    p.add_argument("--checkpoint", type=Path, default=Path("artifacts/resnet34_best.pt"))
+    p.add_argument("--device", type=str, default="auto")
+    a = p.parse_args()
+    res = AlzheimerPredictor(a.checkpoint, a.device).predict_image(Image.open(a.image))
+    print(f"Mode: {res.model_mode}\nPrediction: {res.display_label} ({res.confidence * 100:.2f}%)")
     for cls, prob in res.probabilities.items():
         print(f"  {CLASS_LABELS.get(cls, cls)}: {prob * 100:.2f}%")
 

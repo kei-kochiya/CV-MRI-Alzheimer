@@ -7,10 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-    rel="stylesheet"
-  />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -50,12 +47,7 @@
         </div>
 
         <label id="dropzone" class="dropzone" for="mri-file-input" data-state="default">
-          <input
-            id="mri-file-input"
-            class="dropzone__input"
-            type="file"
-            accept=".jpg,.jpeg,.png,image/jpeg,image/png"
-          />
+          <input id="mri-file-input" class="dropzone__input" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png" />
           <span id="dropzone-title" class="dropzone__title">Select or drop an MRI image</span>
           <span id="dropzone-hint" class="dropzone__hint">JPEG or PNG axial slice — resized to 224 × 224 px</span>
         </label>
@@ -81,12 +73,8 @@
           <div id="prob-list" class="probs" aria-label="Class probabilities"></div>
 
           <div class="actions-row">
-            <button id="download-pdf-btn" type="button" class="btn btn--primary" disabled>
-              Export PDF
-            </button>
-            <button id="rerun-btn" type="button" class="btn" disabled>
-              Re-run scan
-            </button>
+            <button id="download-pdf-btn" type="button" class="btn btn--primary" disabled>Export PDF</button>
+            <button id="rerun-btn" type="button" class="btn" disabled>Re-run scan</button>
           </div>
         </div>
       </div>
@@ -94,36 +82,12 @@
       <div class="viewer-col">
         <div class="viewer-controls">
           <div class="seg-group" role="group" aria-label="Viewer layout">
-            <button
-              id="view-overlay-btn"
-              type="button"
-              class="seg-btn"
-              aria-pressed="true"
-              data-view="overlay"
-            >
-              Overlay
-            </button>
-            <button
-              id="view-split-btn"
-              type="button"
-              class="seg-btn"
-              aria-pressed="false"
-              data-view="side-by-side"
-            >
-              Side-by-side
-            </button>
+            <button id="view-overlay-btn" type="button" class="seg-btn" aria-pressed="true" data-view="overlay">Overlay</button>
+            <button id="view-split-btn" type="button" class="seg-btn" aria-pressed="false" data-view="side-by-side">Side-by-side</button>
           </div>
-
           <label class="slider-wrap" for="heatmap-opacity">
             <span>Heatmap opacity</span>
-            <input
-              id="heatmap-opacity"
-              type="range"
-              min="0"
-              max="100"
-              value="45"
-              aria-label="Heatmap overlay opacity"
-            />
+            <input id="heatmap-opacity" type="range" min="0" max="100" value="45" aria-label="Heatmap overlay opacity" />
             <span id="opacity-value" class="mono-num">45%</span>
           </label>
         </div>
@@ -155,22 +119,10 @@
         </div>
 
         <div class="telemetry-strip" aria-label="Inference telemetry">
-          <div class="telemetry-cell">
-            <span class="telemetry-cell__label">Architecture</span>
-            <span id="tel-arch" class="telemetry-cell__val mono-num">ResNet34</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-cell__label">Runtime device</span>
-            <span id="tel-device" class="telemetry-cell__val mono-num">—</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-cell__label">Inference latency</span>
-            <span id="tel-latency" class="telemetry-cell__val mono-num">—</span>
-          </div>
-          <div class="telemetry-cell">
-            <span class="telemetry-cell__label">Checkpoint Val Acc</span>
-            <span id="tel-valacc" class="telemetry-cell__val mono-num">—</span>
-          </div>
+          <div class="telemetry-cell"><span class="telemetry-cell__label">Architecture</span><span id="tel-arch" class="telemetry-cell__val mono-num">ResNet34</span></div>
+          <div class="telemetry-cell"><span class="telemetry-cell__label">Runtime device</span><span id="tel-device" class="telemetry-cell__val mono-num">—</span></div>
+          <div class="telemetry-cell"><span class="telemetry-cell__label">Inference latency</span><span id="tel-latency" class="telemetry-cell__val mono-num">—</span></div>
+          <div class="telemetry-cell"><span class="telemetry-cell__label">Checkpoint Val Acc</span><span id="tel-valacc" class="telemetry-cell__val mono-num">—</span></div>
         </div>
       </div>
     </section>
@@ -179,48 +131,23 @@
       <div class="spec-section__head">
         <h2 id="spec-heading" class="spec-section__title">Pipeline &amp; Polars manifest</h2>
         <p class="spec-section__sub">
-          Stratified 70 / 15 / 15 splits indexed with Polars and stored in Parquet to prevent
-          batch-level data leakage.
+          Stratified 70 / 15 / 15 splits indexed with Polars and stored in Parquet to prevent batch-level data leakage.
         </p>
       </div>
 
       <div class="spec-grid">
         <dl class="spec-list">
-          <div class="spec-row">
-            <dt>Backbone</dt>
-            <dd id="spec-params" class="mono-num">torchvision.models.resnet34</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Training schedule</dt>
-            <dd class="mono-num">5 warmup + 15 finetune · AdamW + AMP</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Explainability layer</dt>
-            <dd class="mono-num">Grad-CAM · model.layer4[-1]</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Manifest engine</dt>
-            <dd class="mono-num">Polars Parquet · 3.47× faster vs Pandas</dd>
-          </div>
+          <div class="spec-row"><dt>Backbone</dt><dd id="spec-params" class="mono-num">torchvision.models.resnet34</dd></div>
+          <div class="spec-row"><dt>Training schedule</dt><dd class="mono-num">5 warmup + 15 finetune · AdamW + AMP</dd></div>
+          <div class="spec-row"><dt>Explainability layer</dt><dd class="mono-num">Grad-CAM · model.layer4[-1]</dd></div>
+          <div class="spec-row"><dt>Manifest engine</dt><dd class="mono-num">Polars Parquet · zero-leakage manifest</dd></div>
         </dl>
 
         <dl id="dataset-spec-list" class="spec-list">
-          <div class="spec-row">
-            <dt>Mild Dementia</dt>
-            <dd class="mono-num" data-cls="MildDemented">—</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Moderate Dementia</dt>
-            <dd class="mono-num" data-cls="ModerateDemented">—</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Non-Demented</dt>
-            <dd class="mono-num" data-cls="NonDemented">—</dd>
-          </div>
-          <div class="spec-row">
-            <dt>Very Mild Dementia</dt>
-            <dd class="mono-num" data-cls="VeryMildDemented">—</dd>
-          </div>
+          <div class="spec-row"><dt>Mild Dementia</dt><dd class="mono-num" data-cls="MildDemented">—</dd></div>
+          <div class="spec-row"><dt>Moderate Dementia</dt><dd class="mono-num" data-cls="ModerateDemented">—</dd></div>
+          <div class="spec-row"><dt>Non-Demented</dt><dd class="mono-num" data-cls="NonDemented">—</dd></div>
+          <div class="spec-row"><dt>Very Mild Dementia</dt><dd class="mono-num" data-cls="VeryMildDemented">—</dd></div>
         </dl>
       </div>
     </section>
